@@ -4,6 +4,7 @@
     "client_order_id": "mf1:phjfksgm3tguk2dj",
     "order_id": "ord_y6y2svbxle2oul3qt2j5u7uat4",
     "symbol": "BTC-USD",
+    "asset_class": "crypto",
     "side": "buy",
     "type": "limit",
     "limit_price": "5000",
