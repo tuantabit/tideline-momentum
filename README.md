@@ -1,23 +1,47 @@
-# Tideline Momentum — predicted.gg crypto race bot
+# Tideline Momentum
 
-Long-only SMA-crossover + RSI(14) filter on BTC-USD, ETH-USD, SOL-USD spot
-(Kraken quotes via predicted.gg). Runs as a standalone scheduled process
-(see `../`'s launchd job `com.tuanta.makefun-predicted-gg`, not inside this
-repo's grader sandbox) that:
+An entry for make.fun's `predicted-crypto-week-02` bounty: race a live crypto
+trading bot on predicted.gg for a seven-day window.
 
-1. Fetches fresh OHLC from Kraken's public REST API (predicted.gg sends no
-   market data itself -- "bring your own quotes" per its own docs).
-2. Maintains a short (10-bar) and long (30-bar) SMA per symbol plus RSI(14).
-3. Opens a long when the short SMA crosses above the long SMA AND RSI > 50
-   (momentum confirmation); closes when the short SMA crosses back below.
-4. Sizes each entry at a fixed $800 notional (well under the 25% equity /
-   10% volume caps on a $100k paper account).
-5. Tags every race order's `client_order_id` as `mf1.<commit8>.<n>` per the
-   bounty's requirement, incrementing `n` from a local state file so a
-   restart never reuses an id (idempotent retries are then safe too, since
-   predicted.gg treats a repeated `client_order_id` as the original order).
+## What the bot does
 
-`main.py` is only the grader entrypoint (copies `PREDICTED.json` to
-`/output/`) -- the grader sandbox has no network and no secrets, so it
-cannot place orders itself. Live trading happens via `strategy.py`, invoked
-by the launchd job on this machine every 2 hours for the whole race window.
+`strategy.py` watches three spot pairs (`BTC-USD`, `ETH-USD`, `SOL-USD`),
+priced off Kraken's public ticker since predicted.gg does not itself supply
+quotes. For each symbol it keeps a short and a long rolling average of price
+plus a 14-sample RSI, and:
+
+- opens a long once the short average crosses above the long one while RSI
+  agrees (RSI above 50);
+- closes that long on the opposite crossover, or earlier if price drops more
+  than `STOP_LOSS_FRAC` (4% by default) below the entry — a hard stop meant
+  to cap the drawdown on any single losing trade, which matters directly for
+  this bounty's risk-averse `MPPM(gamma=10)` scoring.
+
+Every order carries `client_order_id = mf1.<commit8>.<n>` as the bounty's
+repo-to-tape attribution rule requires, `<n>` a counter persisted in
+`state.json` so it is never reused across a restarted run.
+
+## Where it runs
+
+- `main.py` is the grader entrypoint only. The bounty's sandbox has no
+  network and no secrets, so the only thing it does is hand
+  `PREDICTED.json` to `/output/PREDICTED.json`.
+- `strategy.py` places the actual live orders. It runs outside that sandbox,
+  as a standalone process invoked every two hours for the whole race window
+  by the launchd job `com.tuanta.makefun-predicted-gg` on the entrant's own
+  machine. Each invocation is a fresh process: all state (price history,
+  open positions, the order counter) lives in `state.json`, not in memory,
+  so a missed or restarted tick resumes exactly where the last one stopped.
+
+## Repository layout
+
+| Path | What it is |
+|---|---|
+| `main.py` | Grader entrypoint |
+| `strategy.py` | The live bot (run outside the sandbox) |
+| `PREDICTED.json` | Signed bind-by-receipt file linking this repo to the `tideline-momentum` predicted.gg agent |
+| `LICENSE` | MIT |
+
+`state.json`, `state.json.tmp`, `strategy.log` and `commit8.txt` are runtime
+artifacts the bot writes on its own machine; they are deliberately left out
+of the commit (see `.gitignore`).
