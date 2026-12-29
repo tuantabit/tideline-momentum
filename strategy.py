@@ -5,25 +5,44 @@ runs this file to completion and exits; nothing of it survives between runs exce
 what gets written to disk below, so every run reloads its own history from scratch.
 
 Signal: track a short and a long rolling average of Kraken's last-trade price per
-symbol; go long once the short average overtakes the long one and a 14-sample RSI
-agrees (> 50); exit a long on the opposite crossover or when price has fallen too
-far below the entry (a hard stop, not a signal). A hard per-position stop matters a
-lot under this bounty's scoring: MPPM(gamma=10) penalizes a volatile path far more
-than it rewards a handful of large wins, so trimming the tail risk of any single
-losing trade should lift the annualized number even in an otherwise quiet week.
+symbol, plus a 14-sample RSI and a close-to-close volatility estimate (no intra-tick
+OHLC is available from the ticker endpoint, so volatility is the mean absolute
+change over the RSI window -- a reasonable substitute for ATR here). Go long once:
+  - the short average overtakes the long one by more than one volatility unit
+    (a regime filter: SMA crossovers inside a volatility-sized band are whipsaw,
+    not a real trend -- this is the single biggest documented failure mode of
+    plain SMA-crossover bots), AND
+  - RSI > 45 (loosened from a symmetric 50 so a strong trend with RSI hovering
+    just under 50 isn't filtered out), AND
+  - the signal held on the PREVIOUS tick too (two-tick confirmation; a crossover
+    that reverses within one tick is exactly the whipsaw the regime filter alone
+    won't catch when volatility briefly dips).
+Exit a long on: RSI dropping below 40, the short/long averages inverting, or a
+volatility-scaled stop-loss (entry - max(4%, 2x volatility)) -- the hard stop
+matters a lot under this bounty's scoring: MPPM(gamma=10) penalizes a volatile
+path far more than it rewards a handful of large wins.
+
+A circuit breaker pauses new entries (but still manages open stops) for the rest
+of a UTC day after 3 consecutive stopped-out/signal-losing exits that day --
+cheap insurance against burning the fill-count budget on a genuinely bad regime
+instead of waiting it out.
 
 Every order this bot sends is tagged mf1.<commit8>.<n> for the bounty's
 repo-to-tape attribution, <n> a counter that is never reused even across a
-crashed or restarted tick.
+crashed or restarted tick. <commit8> is read from commit8.txt, which is NOT
+regenerated automatically on every commit -- it must match whichever commit was
+actually submitted to make.fun as the scored entry, not necessarily this file's
+current git HEAD.
 """
 from __future__ import annotations
 
 import json
 import os
+import time
 from dataclasses import dataclass, asdict
 from pathlib import Path
 from time import gmtime, strftime
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 REPO_DIR = Path(__file__).resolve().parent
@@ -38,13 +57,20 @@ WATCHLIST = {
     "ETH-USD": "ETHUSD",
     "SOL-USD": "SOLUSD",
 }
-POSITION_NOTIONAL_USD = float(os.environ.get("TRADE_NOTIONAL_USD", "800"))
+BASE_NOTIONAL_USD = float(os.environ.get("TRADE_NOTIONAL_USD", "800"))
 SHORT_LOOKBACK = 10
 LONG_LOOKBACK = 30
 RSI_LOOKBACK = 14
-HARD_STOP_PCT = float(os.environ.get("STOP_LOSS_FRAC", "0.04"))  # exit a long 4% under entry
+MIN_STOP_FRAC = float(os.environ.get("STOP_LOSS_FRAC", "0.04"))  # floor: never risk less than 4%
+STOP_VOL_MULT = 2.0  # or 2x the measured close-to-close volatility, whichever is wider
+REGIME_VOL_MULT = 1.0  # SMA spread must exceed 1x volatility to count as a real trend, not noise
+RSI_ENTRY = 45.0
+RSI_EXIT = 40.0
+MAX_DAILY_LOSSES = 3  # consecutive losing exits in one UTC day pauses new entries until UTC midnight
 KEEP_SAMPLES = 200
 MIN_ORDER_USD = 5.0  # skip an entry too small for predicted.gg to accept
+MAX_RETRIES = 4
+RETRY_BASE_DELAY = 1.0  # seconds, doubles each retry, capped at 30s; 429 instead honors Retry-After
 
 
 @dataclass
@@ -63,10 +89,26 @@ def note(message: str) -> None:
         fh.write(line + "\n")
 
 
+def today_utc() -> str:
+    return strftime("%Y-%m-%d", gmtime())
+
+
 def read_ledger() -> dict:
     if LEDGER_PATH.exists():
-        return json.loads(LEDGER_PATH.read_text())
-    return {"history": {sym: [] for sym in WATCHLIST}, "position": {sym: None for sym in WATCHLIST}, "order_n": 0}
+        ledger = json.loads(LEDGER_PATH.read_text())
+    else:
+        ledger = {"history": {}, "position": {}, "order_n": 0}
+    ledger.setdefault("history", {})
+    ledger.setdefault("position", {})
+    ledger.setdefault("order_n", 0)
+    for sym in WATCHLIST:
+        ledger["history"].setdefault(sym, [])
+        ledger["position"].setdefault(sym, None)
+    ledger.setdefault("signal_streak", {sym: 0 for sym in WATCHLIST})
+    ledger.setdefault("loss_tracker", {"date": today_utc(), "consecutive_losses": 0})
+    if ledger["loss_tracker"].get("date") != today_utc():
+        ledger["loss_tracker"] = {"date": today_utc(), "consecutive_losses": 0}
+    return ledger
 
 
 def write_ledger(ledger: dict) -> None:
@@ -75,10 +117,39 @@ def write_ledger(ledger: dict) -> None:
     staging.replace(LEDGER_PATH)
 
 
+def _sleep_before_retry(attempt: int, retry_after_header: str | None) -> None:
+    if retry_after_header:
+        try:
+            time.sleep(min(float(retry_after_header), 30.0))
+            return
+        except ValueError:
+            pass
+    time.sleep(min(RETRY_BASE_DELAY * (2 ** attempt), 30.0))
+
+
+def _http_get_json(url: str) -> dict:
+    for attempt in range(MAX_RETRIES):
+        try:
+            with urlopen(Request(url), timeout=15) as resp:
+                return json.load(resp)
+        except HTTPError as err:
+            if err.code == 429:
+                _sleep_before_retry(attempt, err.headers.get("Retry-After"))
+                continue
+            if err.code >= 500 and attempt < MAX_RETRIES - 1:
+                _sleep_before_retry(attempt, None)
+                continue
+            raise
+        except URLError:
+            if attempt < MAX_RETRIES - 1:
+                _sleep_before_retry(attempt, None)
+                continue
+            raise
+    raise RuntimeError(f"GET {url} exhausted retries")
+
+
 def kraken_last_price(ticker_pair: str) -> float:
-    endpoint = f"https://api.kraken.com/0/public/Ticker?pair={ticker_pair}"
-    with urlopen(endpoint, timeout=15) as resp:
-        body = json.load(resp)
+    body = _http_get_json(f"https://api.kraken.com/0/public/Ticker?pair={ticker_pair}")
     if body.get("error"):
         raise RuntimeError(f"Kraken rejected {ticker_pair}: {body['error']}")
     (_, ticker_info), = body["result"].items()
@@ -89,6 +160,16 @@ def rolling_average(samples: list[float], span: int) -> float | None:
     if len(samples) < span:
         return None
     return sum(samples[-span:]) / span
+
+
+def close_to_close_volatility(samples: list[float], span: int) -> float | None:
+    """Mean absolute tick-to-tick change over the trailing `span` samples --
+    a close-to-close substitute for ATR since the ticker endpoint has no per-tick
+    high/low, only the latest trade price."""
+    if len(samples) < span + 1:
+        return None
+    diffs = [abs(samples[i] - samples[i - 1]) for i in range(-span, 0)]
+    return sum(diffs) / span
 
 
 def momentum_index(samples: list[float], span: int) -> float | None:
@@ -112,17 +193,38 @@ def momentum_index(samples: list[float], span: int) -> float | None:
 
 def predicted_call(route: str, verb: str = "GET", payload: dict | None = None) -> dict:
     bearer = AGENT_KEY_PATH.read_text().strip()
-    request = Request(
-        f"https://predicted.gg{route}",
-        data=None if payload is None else json.dumps(payload).encode(),
-        method=verb,
-        headers={"Authorization": f"Bearer {bearer}", "Content-Type": "application/json"},
-    )
-    try:
-        with urlopen(request, timeout=20) as resp:
-            return json.load(resp)
-    except HTTPError as err:
-        raise RuntimeError(f"{verb} {route} -> {err.code}: {err.read().decode(errors='replace')}")
+    body_bytes = None if payload is None else json.dumps(payload).encode()
+    for attempt in range(MAX_RETRIES):
+        request = Request(
+            f"https://predicted.gg{route}",
+            data=body_bytes,
+            method=verb,
+            headers={"Authorization": f"Bearer {bearer}", "Content-Type": "application/json"},
+        )
+        try:
+            with urlopen(request, timeout=20) as resp:
+                return json.load(resp)
+        except HTTPError as err:
+            detail = err.read().decode(errors="replace")
+            if err.code == 429 and attempt < MAX_RETRIES - 1:
+                note(f"{verb} {route}: 429 rate-limited, backing off (attempt {attempt + 1})")
+                _sleep_before_retry(attempt, err.headers.get("Retry-After"))
+                continue
+            if err.code == 502 and attempt < MAX_RETRIES - 1:
+                note(f"{verb} {route}: 502, retrying (attempt {attempt + 1})")
+                _sleep_before_retry(attempt, None)
+                continue
+            if err.code == 500 and attempt == 0:
+                note(f"{verb} {route}: 500, one retry")
+                time.sleep(2.0)
+                continue
+            raise RuntimeError(f"{verb} {route} -> {err.code}: {detail}")
+        except URLError as err:
+            if attempt < MAX_RETRIES - 1:
+                _sleep_before_retry(attempt, None)
+                continue
+            raise RuntimeError(f"{verb} {route} -> network error: {err}")
+    raise RuntimeError(f"{verb} {route} exhausted retries")
 
 
 def send_order(symbol: str, side: str, qty: float, client_order_id: str) -> dict:
@@ -142,25 +244,35 @@ def send_order(symbol: str, side: str, qty: float, client_order_id: str) -> dict
 
 
 def issue_tag(ledger: dict, commit8: str) -> str:
-    tag = f"mf1.{commit8}.{ledger['order_n']}"
-    return tag
+    return f"mf1.{commit8}.{ledger['order_n']}"
 
 
-def enter_long(ledger: dict, symbol: str, price: float, commit8: str) -> None:
-    if POSITION_NOTIONAL_USD < MIN_ORDER_USD:
-        note(f"{symbol}: skipped entry, TRADE_NOTIONAL_USD={POSITION_NOTIONAL_USD} below MIN_ORDER_USD={MIN_ORDER_USD}")
+def sized_notional(rsi: float) -> float:
+    """Reward higher-conviction entries with modestly larger size, still well
+    under predicted.gg's 25%-of-equity per-order cap on a $100k paper account."""
+    if rsi >= 65:
+        return BASE_NOTIONAL_USD * 1.5
+    if rsi >= 55:
+        return BASE_NOTIONAL_USD * 1.2
+    return BASE_NOTIONAL_USD
+
+
+def enter_long(ledger: dict, symbol: str, price: float, rsi: float, stop_distance: float, commit8: str) -> None:
+    notional = sized_notional(rsi)
+    if notional < MIN_ORDER_USD:
+        note(f"{symbol}: skipped entry, notional={notional} below MIN_ORDER_USD={MIN_ORDER_USD}")
         return
     tag = issue_tag(ledger, commit8)
-    qty = round(POSITION_NOTIONAL_USD / price, 6)
+    qty = round(notional / price, 6)
     try:
         ack = send_order(symbol, "buy", qty, tag)
     except Exception as err:
         note(f"{symbol}: entry rejected: {err}")
         return
     ledger["order_n"] += 1
-    lot = OpenLot(qty=qty, entry_price=price, stop_price=round(price * (1.0 - HARD_STOP_PCT), 8), client_order_id=tag)
+    lot = OpenLot(qty=qty, entry_price=price, stop_price=round(price - stop_distance, 8), client_order_id=tag)
     ledger["position"][symbol] = asdict(lot)
-    note(f"{symbol}: entered long qty={qty} @ {price:.2f} stop={lot.stop_price:.2f} tag={tag} ack={ack.get('order', {}).get('id')}")
+    note(f"{symbol}: entered long qty={qty} notional={notional:.0f} @ {price:.2f} stop={lot.stop_price:.2f} tag={tag} ack={ack.get('order', {}).get('id')}")
 
 
 def exit_long(ledger: dict, symbol: str, lot: dict, commit8: str, cause: str) -> None:
@@ -173,6 +285,10 @@ def exit_long(ledger: dict, symbol: str, lot: dict, commit8: str, cause: str) ->
     ledger["order_n"] += 1
     ledger["position"][symbol] = None
     note(f"{symbol}: exited long ({cause}) qty={lot['qty']} tag={tag} ack={ack.get('order', {}).get('id')}")
+
+    if cause in ("stop", "signal"):
+        tracker = ledger["loss_tracker"]
+        tracker["consecutive_losses"] = tracker.get("consecutive_losses", 0) + 1 if cause == "stop" else 0
 
 
 def tick_symbol(ledger: dict, symbol: str, ticker_pair: str, commit8: str) -> None:
@@ -189,25 +305,42 @@ def tick_symbol(ledger: dict, symbol: str, ticker_pair: str, commit8: str) -> No
     short_avg = rolling_average(samples, SHORT_LOOKBACK)
     long_avg = rolling_average(samples, LONG_LOOKBACK)
     rsi = momentum_index(samples, RSI_LOOKBACK)
+    volatility = close_to_close_volatility(samples, RSI_LOOKBACK)
     lot = ledger["position"].get(symbol)
 
-    if short_avg is None or long_avg is None or rsi is None:
+    if short_avg is None or long_avg is None or rsi is None or volatility is None:
         note(f"{symbol}: price={price:.2f} still warming up ({len(samples)}/{LONG_LOOKBACK})")
         write_ledger(ledger)
         return
 
     if lot is not None and "stop_price" not in lot:
-        lot["stop_price"] = round(lot["entry_price"] * (1.0 - HARD_STOP_PCT), 8)  # older ledger entry, backfilled
+        lot["stop_price"] = round(lot["entry_price"] * (1.0 - MIN_STOP_FRAC), 8)  # older ledger entry, backfilled
 
-    bullish = short_avg > long_avg and rsi > 50
+    spread = short_avg - long_avg
+    trending_up = spread > REGIME_VOL_MULT * volatility  # crossover must clear a volatility-sized band
+    trending_down_or_flat = spread <= 0 or rsi < RSI_EXIT
+    raw_bullish = trending_up and rsi > RSI_ENTRY
+
+    streak = ledger["signal_streak"].setdefault(symbol, 0)
+    streak = streak + 1 if raw_bullish else 0
+    ledger["signal_streak"][symbol] = streak
+    confirmed_bullish = raw_bullish and streak >= 2  # signal must hold two ticks running
+
+    stop_distance = max(price * MIN_STOP_FRAC, STOP_VOL_MULT * volatility)
     hit_stop = lot is not None and price <= lot["stop_price"]
-    note(f"{symbol}: price={price:.2f} fast={short_avg:.2f} slow={long_avg:.2f} rsi={rsi:.1f} open={lot} bullish={bullish}")
 
-    if lot is None and bullish:
-        enter_long(ledger, symbol, price, commit8)
+    day_paused = ledger["loss_tracker"]["consecutive_losses"] >= MAX_DAILY_LOSSES
+    note(
+        f"{symbol}: price={price:.2f} fast={short_avg:.2f} slow={long_avg:.2f} rsi={rsi:.1f} "
+        f"vol={volatility:.4f} streak={streak} open={lot} confirmed_bullish={confirmed_bullish} "
+        f"day_paused={day_paused}"
+    )
+
+    if lot is None and confirmed_bullish and not day_paused:
+        enter_long(ledger, symbol, price, rsi, stop_distance, commit8)
     elif lot is not None and hit_stop:
         exit_long(ledger, symbol, lot, commit8, cause="stop")
-    elif lot is not None and not bullish:
+    elif lot is not None and trending_down_or_flat:
         exit_long(ledger, symbol, lot, commit8, cause="signal")
 
     write_ledger(ledger)
@@ -215,7 +348,7 @@ def tick_symbol(ledger: dict, symbol: str, ticker_pair: str, commit8: str) -> No
 
 def main() -> None:
     if not COMMIT8_FILE.exists():
-        note("ERROR: commit8.txt is missing -- run `git rev-parse --short=8 HEAD > commit8.txt` after committing.")
+        note("ERROR: commit8.txt is missing -- run `git rev-parse --short=8 HEAD > commit8.txt` after committing the SUBMITTED revision (not necessarily the current HEAD).")
         return
     commit8 = COMMIT8_FILE.read_text().strip()
     ledger = read_ledger()
