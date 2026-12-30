@@ -20,10 +20,26 @@ volatility-scaled stop-loss (entry - max(4%, 2x volatility)) -- the hard stop
 matters a lot under this bounty's scoring: MPPM(gamma=10) penalizes a volatile
 path far more than it rewards a handful of large wins.
 
-A circuit breaker pauses new entries (but still manages open stops) for the rest
-of a UTC day after 3 consecutive stopped-out/signal-losing exits that day --
-cheap insurance against burning the fill-count budget on a genuinely bad regime
-instead of waiting it out.
+Position sizing (added 2026-12-30, replacing a flat-notional RSI multiplier):
+fixed-fractional risk sizing, `units = (equity * ACCOUNT_RISK_PCT) / stop_distance`
+-- the same dollar amount is put at risk per trade regardless of how wide the
+volatility-scaled stop happens to be for that symbol/tick, instead of the old
+scheme where a wider stop silently risked more dollars at the same notional.
+ACCOUNT_RISK_PCT is deliberately tuned small (0.05%, not the textbook 1-2%) so
+the resulting notional lands near the old flat-$800-1200 scale at a typical 4%
+stop -- a textbook risk-per-trade % would imply a ~25%-of-equity notional at
+this stop width, choppy equity curve and all, which is exactly what
+MPPM(gamma=10) punishes. The RSI-tier multiplier is kept on top as a conviction
+scalar, and the result is hard-capped at MAX_NOTIONAL_PCT of equity (well under
+predicted.gg's own 25%-of-equity per-order cap, which this sizing rarely nears).
+
+Two independent circuit breakers pause new entries (but still manage open
+stops): the daily one (3, loosened to 5, consecutive stopped-out/signal-losing
+exits in a UTC day), and a drawdown-from-peak-equity one (added 2026-12-30:
+pause once account equity is down DRAWDOWN_PAUSE_PCT from its highest point
+seen this run) -- the daily one only catches a losing streak *within* a day and
+resets at UTC midnight, so it would not by itself catch a slower bleed spread
+across several days.
 
 Every order this bot sends is tagged mf1.<commit8>.<n> for the bounty's
 repo-to-tape attribution, <n> a counter that is never reused even across a
@@ -55,7 +71,6 @@ WATCHLIST = {
     "ETH-USD": "ETHUSD",
     "SOL-USD": "SOLUSD",
 }
-BASE_NOTIONAL_USD = float(os.environ.get("TRADE_NOTIONAL_USD", "800"))
 # Loosened 2026-12-30: after the first day's 3 round trips (6 fills), the
 # market kept trending without a fresh crossover, and the bounty's scoring
 # requires window_fills >= 10 to be paid-eligible at all -- a bot that never
@@ -74,6 +89,15 @@ RSI_ENTRY = 42.0  # loosened from 45.0, still a couple points above RSI_EXIT
 RSI_EXIT = 40.0
 CONFIRM_TICKS = 1  # loosened from 2 -- one tick of the signal is enough to enter
 MAX_DAILY_LOSSES = 5  # loosened from 3 -- give the looser entry filter more room before pausing
+ACCOUNT_RISK_PCT = 0.0005  # risk 0.05% of equity per trade, scaled by the stop distance --
+# chosen to land near the old flat-$800-1200 notional scale at a typical ~4% stop
+# (equity * 0.0005 / 0.04 = equity * 1.25%), NOT a textbook 1-2% risk-per-trade
+# rule: that would imply a ~25%-of-equity notional at this stop width, which
+# would make the equity curve far choppier right when MPPM(gamma=10) punishes
+# exactly that. MAX_NOTIONAL_PCT below is a safety cap, not the sizing target.
+MAX_NOTIONAL_PCT = 0.20  # hard cap per order, well under predicted.gg's own 25%-of-equity cap
+DRAWDOWN_PAUSE_PCT = 0.08  # pause new entries once equity is down >8% from this run's peak
+FALLBACK_EQUITY_USD = 100000.0  # predicted.gg's known starting equity, used only if /v1/account fails AND no cached value exists yet
 KEEP_SAMPLES = 200
 MIN_ORDER_USD = 5.0  # skip an entry too small for predicted.gg to accept
 MAX_RETRIES = 4
@@ -254,18 +278,49 @@ def issue_tag(ledger: dict, commit8: str) -> str:
     return f"mf1.{commit8}.{ledger['order_n']}"
 
 
-def sized_notional(rsi: float) -> float:
-    """Reward higher-conviction entries with modestly larger size, still well
-    under predicted.gg's 25%-of-equity per-order cap on a $100k paper account."""
+def fetch_equity(ledger: dict) -> float:
+    """Live account equity, used both for fixed-fractional risk sizing and the
+    drawdown-pause circuit breaker. Falls back to the last cached value (or
+    FALLBACK_EQUITY_USD if there isn't one yet) if the account endpoint is
+    unreachable, rather than skipping the whole tick -- open-position stop
+    checks still need to run even when this call fails."""
+    try:
+        account = predicted_call("/v1/account")
+        equity = float(account["equity"])
+        ledger["last_equity"] = equity
+        return equity
+    except Exception as err:
+        equity = ledger.get("last_equity", FALLBACK_EQUITY_USD)
+        note(f"account equity unavailable, using cached/fallback {equity:.2f}: {err}")
+        return equity
+
+
+def rsi_conviction_mult(rsi: float) -> float:
+    """Conviction scalar on top of the risk-based base size, not the base size
+    itself (see risk_based_notional)."""
     if rsi >= 65:
-        return BASE_NOTIONAL_USD * 1.5
+        return 1.5
     if rsi >= 55:
-        return BASE_NOTIONAL_USD * 1.2
-    return BASE_NOTIONAL_USD
+        return 1.2
+    return 1.0
 
 
-def enter_long(ledger: dict, symbol: str, price: float, rsi: float, stop_distance: float, commit8: str) -> None:
-    notional = sized_notional(rsi)
+def risk_based_notional(equity: float, price: float, rsi: float, stop_distance: float) -> float:
+    """Fixed-fractional sizing: risk a constant ACCOUNT_RISK_PCT of equity per
+    trade regardless of how wide this symbol's volatility-scaled stop happens
+    to be right now -- the old flat-notional-times-RSI-tier scheme risked more
+    dollars on a wide-stop trade than a tight-stop one at the same notional.
+    `units = (equity * ACCOUNT_RISK_PCT) / stop_distance`, converted back to a
+    notional via `* price`, then scaled by the RSI conviction tier and capped."""
+    stop_frac = stop_distance / price
+    if stop_frac <= 0:
+        return 0.0
+    notional = (equity * ACCOUNT_RISK_PCT / stop_frac) * rsi_conviction_mult(rsi)
+    return min(notional, equity * MAX_NOTIONAL_PCT)
+
+
+def enter_long(ledger: dict, symbol: str, price: float, rsi: float, stop_distance: float, commit8: str, equity: float) -> None:
+    notional = risk_based_notional(equity, price, rsi, stop_distance)
     if notional < MIN_ORDER_USD:
         note(f"{symbol}: skipped entry, notional={notional} below MIN_ORDER_USD={MIN_ORDER_USD}")
         return
@@ -298,7 +353,7 @@ def exit_long(ledger: dict, symbol: str, lot: dict, commit8: str, cause: str) ->
         tracker["consecutive_losses"] = tracker.get("consecutive_losses", 0) + 1 if cause == "stop" else 0
 
 
-def tick_symbol(ledger: dict, symbol: str, ticker_pair: str, commit8: str) -> None:
+def tick_symbol(ledger: dict, symbol: str, ticker_pair: str, commit8: str, equity: float, drawdown_paused: bool) -> None:
     try:
         price = kraken_last_price(ticker_pair)
     except Exception as err:
@@ -340,11 +395,11 @@ def tick_symbol(ledger: dict, symbol: str, ticker_pair: str, commit8: str) -> No
     note(
         f"{symbol}: price={price:.2f} fast={short_avg:.2f} slow={long_avg:.2f} rsi={rsi:.1f} "
         f"vol={volatility:.4f} streak={streak} open={lot} confirmed_bullish={confirmed_bullish} "
-        f"day_paused={day_paused}"
+        f"day_paused={day_paused} drawdown_paused={drawdown_paused} equity={equity:.2f}"
     )
 
-    if lot is None and confirmed_bullish and not day_paused:
-        enter_long(ledger, symbol, price, rsi, stop_distance, commit8)
+    if lot is None and confirmed_bullish and not day_paused and not drawdown_paused:
+        enter_long(ledger, symbol, price, rsi, stop_distance, commit8, equity)
     elif lot is not None and hit_stop:
         exit_long(ledger, symbol, lot, commit8, cause="stop")
     elif lot is not None and trending_down_or_flat:
@@ -359,8 +414,17 @@ def main() -> None:
         return
     commit8 = COMMIT8_FILE.read_text().strip()
     ledger = read_ledger()
+
+    equity = fetch_equity(ledger)
+    peak_equity = max(ledger.get("peak_equity", equity), equity)
+    ledger["peak_equity"] = peak_equity
+    drawdown_frac = (peak_equity - equity) / peak_equity if peak_equity > 0 else 0.0
+    drawdown_paused = drawdown_frac >= DRAWDOWN_PAUSE_PCT
+    if drawdown_paused:
+        note(f"drawdown pause active: equity={equity:.2f} peak={peak_equity:.2f} drawdown={drawdown_frac:.1%}")
+
     for symbol, ticker_pair in WATCHLIST.items():
-        tick_symbol(ledger, symbol, ticker_pair, commit8)
+        tick_symbol(ledger, symbol, ticker_pair, commit8, equity, drawdown_paused)
 
 
 if __name__ == "__main__":
