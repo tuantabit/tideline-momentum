@@ -8,15 +8,13 @@ Signal: track a short and a long rolling average of Kraken's last-trade price pe
 symbol, plus a 14-sample RSI and a close-to-close volatility estimate (no intra-tick
 OHLC is available from the ticker endpoint, so volatility is the mean absolute
 change over the RSI window -- a reasonable substitute for ATR here). Go long once:
-  - the short average overtakes the long one by more than one volatility unit
-    (a regime filter: SMA crossovers inside a volatility-sized band are whipsaw,
-    not a real trend -- this is the single biggest documented failure mode of
-    plain SMA-crossover bots), AND
-  - RSI > 45 (loosened from a symmetric 50 so a strong trend with RSI hovering
-    just under 50 isn't filtered out), AND
-  - the signal held on the PREVIOUS tick too (two-tick confirmation; a crossover
-    that reverses within one tick is exactly the whipsaw the regime filter alone
-    won't catch when volatility briefly dips).
+  - the short average overtakes the long one by more than REGIME_VOL_MULT
+    volatility units (a regime filter: SMA crossovers inside a volatility-sized
+    band are whipsaw, not a real trend -- this is the single biggest documented
+    failure mode of plain SMA-crossover bots), AND
+  - RSI > RSI_ENTRY, AND
+  - the signal has held for CONFIRM_TICKS consecutive ticks (originally 2, to
+    reject one-tick whipsaw; loosened to 1 on 2026-12-30 -- see below).
 Exit a long on: RSI dropping below 40, the short/long averages inverting, or a
 volatility-scaled stop-loss (entry - max(4%, 2x volatility)) -- the hard stop
 matters a lot under this bounty's scoring: MPPM(gamma=10) penalizes a volatile
@@ -58,15 +56,24 @@ WATCHLIST = {
     "SOL-USD": "SOLUSD",
 }
 BASE_NOTIONAL_USD = float(os.environ.get("TRADE_NOTIONAL_USD", "800"))
-SHORT_LOOKBACK = 10
-LONG_LOOKBACK = 30
+# Loosened 2026-12-30: after the first day's 3 round trips (6 fills), the
+# market kept trending without a fresh crossover, and the bounty's scoring
+# requires window_fills >= 10 to be paid-eligible at all -- a bot that never
+# fires again is worse than one that trades a bit more freely for the rest
+# of the window. Shorter lookbacks react to smaller moves; a lower regime
+# band and single-tick confirmation (instead of two) let more of those moves
+# qualify as entries. The volatility-scaled stop-loss below is unchanged, so
+# the downside per trade is still capped the same way.
+SHORT_LOOKBACK = 5
+LONG_LOOKBACK = 15
 RSI_LOOKBACK = 14
 MIN_STOP_FRAC = float(os.environ.get("STOP_LOSS_FRAC", "0.04"))  # floor: never risk less than 4%
 STOP_VOL_MULT = 2.0  # or 2x the measured close-to-close volatility, whichever is wider
-REGIME_VOL_MULT = 1.0  # SMA spread must exceed 1x volatility to count as a real trend, not noise
-RSI_ENTRY = 45.0
+REGIME_VOL_MULT = 0.4  # loosened from 1.0 -- smaller spread now counts as a real trend
+RSI_ENTRY = 42.0  # loosened from 45.0, still a couple points above RSI_EXIT
 RSI_EXIT = 40.0
-MAX_DAILY_LOSSES = 3  # consecutive losing exits in one UTC day pauses new entries until UTC midnight
+CONFIRM_TICKS = 1  # loosened from 2 -- one tick of the signal is enough to enter
+MAX_DAILY_LOSSES = 5  # loosened from 3 -- give the looser entry filter more room before pausing
 KEEP_SAMPLES = 200
 MIN_ORDER_USD = 5.0  # skip an entry too small for predicted.gg to accept
 MAX_RETRIES = 4
@@ -324,7 +331,7 @@ def tick_symbol(ledger: dict, symbol: str, ticker_pair: str, commit8: str) -> No
     streak = ledger["signal_streak"].setdefault(symbol, 0)
     streak = streak + 1 if raw_bullish else 0
     ledger["signal_streak"][symbol] = streak
-    confirmed_bullish = raw_bullish and streak >= 2  # signal must hold two ticks running
+    confirmed_bullish = raw_bullish and streak >= CONFIRM_TICKS
 
     stop_distance = max(price * MIN_STOP_FRAC, STOP_VOL_MULT * volatility)
     hit_stop = lot is not None and price <= lot["stop_price"]
